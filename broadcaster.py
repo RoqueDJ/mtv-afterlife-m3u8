@@ -1,30 +1,74 @@
 
 import os
 import time
+import json
 import subprocess
-import threading
 from pathlib import Path
 
 from playlist import make_cycle
 
 FFMPEG = os.getenv("FFMPEG", "ffmpeg")
+FFPROBE = os.getenv("FFPROBE", "ffprobe")
 
 SEGMENT_LENGTH = 6
 PLAYLIST_SIZE = 8
 MAX_RETRIES = 3
 
-VIDEO_WIDTH = 1280
-VIDEO_HEIGHT = 720
-
 VIDEO_BITRATE = "1800k"
 AUDIO_BITRATE = "128k"
 
+PROBE_TIMEOUT = 30
 
-def ffmpeg_command(url, output_dir):
+
+def probe_media(url):
+    """Detect video and audio codecs."""
+
+    command = [
+        FFPROBE,
+        "-v", "error",
+        "-rw_timeout", "20000000",
+        "-show_entries",
+        "stream=codec_type,codec_name",
+        "-of", "json",
+        url
+    ]
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=PROBE_TIMEOUT,
+            check=True
+        )
+
+        data = json.loads(result.stdout)
+
+        video_codec = None
+        audio_codec = None
+
+        for stream in data.get("streams", []):
+            if stream.get("codec_type") == "video":
+                video_codec = stream.get("codec_name")
+
+            elif stream.get("codec_type") == "audio":
+                audio_codec = stream.get("codec_name")
+
+        return video_codec, audio_codec
+
+    except Exception as error:
+        print(f"Codec detection failed: {error}", flush=True)
+        return None, None
+
+
+def ffmpeg_command(url, output_dir, mode="copy"):
     playlist_path = output_dir / "stream.m3u8"
-    segment_path = output_dir / "segment_%09d.ts"
 
-    return [
+    # Prevent different FFmpeg processes from overwriting segments.
+    unique_id = time.time_ns()
+    segment_path = output_dir / f"segment_{unique_id}_%09d.ts"
+
+    command = [
         FFMPEG,
         "-hide_banner",
         "-loglevel", "warning",
@@ -35,38 +79,50 @@ def ffmpeg_command(url, output_dir):
         "-reconnect_streamed", "1",
         "-reconnect_delay_max", "5",
         "-rw_timeout", "20000000",
+
         "-re",
         "-i", url,
 
         "-map", "0:v:0",
-        "-map", "0:a:0?",
+        "-map", "0:a:0?"
+    ]
 
-        "-vf",
-        (
-            "scale=1280:720:"
-            "force_original_aspect_ratio=decrease,"
-            "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
-            "setsar=1,fps=30"
-        ),
+    if mode == "copy":
+        command.extend([
+            "-c:v", "copy",
+            "-c:a", "copy"
+        ])
 
-        "-c:v", "libx264",
-        "-preset", "ultrafast",
-        "-tune", "zerolatency",
-        "-profile:v", "main",
-        "-pix_fmt", "yuv420p",
-        "-r", "30",
-        "-g", "180",
-        "-keyint_min", "180",
-        "-sc_threshold", "0",
-        "-b:v", VIDEO_BITRATE,
-        "-maxrate", "2200k",
-        "-bufsize", "3600k",
+    else:
+        command.extend([
+            "-vf",
+            (
+                "scale=1280:720:"
+                "force_original_aspect_ratio=decrease,"
+                "pad=1280:720:(ow-iw)/2:(oh-ih)/2,"
+                "setsar=1,fps=30"
+            ),
 
-        "-c:a", "aac",
-        "-b:a", AUDIO_BITRATE,
-        "-ac", "2",
-        "-ar", "48000",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-tune", "zerolatency",
+            "-profile:v", "main",
+            "-pix_fmt", "yuv420p",
+            "-r", "30",
+            "-g", "180",
+            "-keyint_min", "180",
+            "-sc_threshold", "0",
+            "-b:v", VIDEO_BITRATE,
+            "-maxrate", "2200k",
+            "-bufsize", "3600k",
 
+            "-c:a", "aac",
+            "-b:a", AUDIO_BITRATE,
+            "-ac", "2",
+            "-ar", "48000"
+        ])
+
+    command.extend([
         "-f", "hls",
         "-hls_time", str(SEGMENT_LENGTH),
         "-hls_list_size", str(PLAYLIST_SIZE),
@@ -79,7 +135,9 @@ def ffmpeg_command(url, output_dir):
 
         "-hls_segment_filename", str(segment_path),
         str(playlist_path)
-    ]
+    ])
+
+    return command
 
 
 def clear_old_files(output_dir):
@@ -91,18 +149,46 @@ def clear_old_files(output_dir):
 
 
 def run_video(item, output_dir):
-    command = ffmpeg_command(item["url"], output_dir)
+    url = item["url"]
 
-    try:
-        result = subprocess.run(
-            command,
-            check=False
+    video_codec, audio_codec = probe_media(url)
+
+    print(
+        f"Detected codecs: video={video_codec}, audio={audio_codec}",
+        flush=True
+    )
+
+    copy_compatible = (
+        video_codec == "h264"
+        and audio_codec in ("aac", None)
+    )
+
+    modes = ["copy", "encode"] if copy_compatible else ["encode"]
+
+    for mode in modes:
+        print(
+            f"Starting {item['title']} using {mode} mode.",
+            flush=True
         )
-        return result.returncode == 0
 
-    except Exception as error:
-        print(f"FFmpeg error: {error}", flush=True)
-        return False
+        command = ffmpeg_command(url, output_dir, mode)
+
+        try:
+            result = subprocess.run(command, check=False)
+
+            if result.returncode == 0:
+                return True
+
+            print(
+                f"FFmpeg exited with code {result.returncode} "
+                f"using {mode} mode.",
+                flush=True
+            )
+
+        except Exception as error:
+            print(f"FFmpeg error: {error}", flush=True)
+
+    return False
 
 
 def broadcaster(output_dir, update_status):
@@ -111,7 +197,10 @@ def broadcaster(output_dir, update_status):
     output_dir = Path(output_dir)
     clear_old_files(output_dir)
 
-    print("MTV Afterlife 90s broadcaster started.", flush=True)
+    print(
+        "MTV Afterlife 90s broadcaster started.",
+        flush=True
+    )
 
     while True:
         schedule = make_cycle(previous_last_song)
