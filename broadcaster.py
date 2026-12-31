@@ -4,11 +4,9 @@ import json
 import math
 import shutil
 import subprocess
-import threading
 import tempfile
 
 from pathlib import Path
-from datetime import datetime, timezone
 
 from playlist import make_cycle
 
@@ -61,7 +59,10 @@ def probe_media(url):
         return video_codec, audio_codec
 
     except Exception as error:
-        print(f"Codec detection failed: {error}", flush=True)
+        print(
+            f"Codec detection failed: {error}",
+            flush=True
+        )
         return None, None
 
 
@@ -185,7 +186,8 @@ def write_live_playlist(output_dir, entries, sequence):
     temp_path = output_dir / "stream.m3u8.tmp"
 
     max_duration = max(
-        [entry["duration"] for entry in entries] or [SEGMENT_LENGTH]
+        [entry["duration"] for entry in entries]
+        or [SEGMENT_LENGTH]
     )
 
     target_duration = max(
@@ -208,9 +210,7 @@ def write_live_playlist(output_dir, entries, sequence):
             f"#EXTINF:{entry['duration']:.6f},"
         )
 
-        lines.append(
-            entry["filename"]
-        )
+        lines.append(entry["filename"])
 
     temp_path.write_text(
         "\n".join(lines) + "\n",
@@ -222,31 +222,25 @@ def write_live_playlist(output_dir, entries, sequence):
 
 def publish_segment(
     source,
+    duration,
     output_dir,
     entries,
     sequence,
     first_segment
 ):
-    filename = (
-        f"segment_{sequence:09d}.ts"
-    )
-
+    filename = f"segment_{sequence:09d}.ts"
     destination = output_dir / filename
 
-    shutil.copyfile(
-        source,
-        destination
-    )
+    shutil.copyfile(source, destination)
 
     entries.append({
         "filename": filename,
-        "duration": source_duration,
+        "duration": duration,
         "discontinuity": first_segment
     })
 
     while len(entries) > PLAYLIST_SIZE:
         removed = entries.pop(0)
-
         old_file = output_dir / removed["filename"]
 
         try:
@@ -324,6 +318,8 @@ def run_video(item, output_dir, entries, sequence):
                 mode
             )
 
+            process = None
+
             try:
                 process = subprocess.Popen(command)
 
@@ -344,11 +340,11 @@ def run_video(item, output_dir, entries, sequence):
                     if segment is None:
                         break
 
-                    # Keep an initial buffer before playback catches up.
                     if published >= BUFFER_SEGMENTS:
-                        time.sleep(previous_duration or SEGMENT_LENGTH)
+                        time.sleep(
+                            previous_duration or SEGMENT_LENGTH
+                        )
 
-                        # Check for newly completed segments after waiting.
                         segment = wait_for_segment(
                             playlist_path,
                             published,
@@ -366,6 +362,7 @@ def run_video(item, output_dir, entries, sequence):
 
                     next_sequence = publish_segment(
                         source,
+                        source_duration,
                         output_dir,
                         entries,
                         next_sequence,
@@ -391,6 +388,10 @@ def run_video(item, output_dir, entries, sequence):
                     f"FFmpeg error: {error}",
                     flush=True
                 )
+
+                if process is not None:
+                    process.terminate()
+                    process.wait()
 
     return False, sequence
 
