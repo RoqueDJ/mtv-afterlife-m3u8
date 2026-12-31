@@ -15,8 +15,7 @@ FFMPEG = os.getenv("FFMPEG", "ffmpeg")
 FFPROBE = os.getenv("FFPROBE", "ffprobe")
 
 SEGMENT_LENGTH = 6
-PLAYLIST_SIZE = 8
-BUFFER_SEGMENTS = 3
+PLAYLIST_SIZE = 30
 MAX_RETRIES = 3
 
 VIDEO_BITRATE = "1800k"
@@ -330,11 +329,7 @@ def run_video(item, output_dir, entries, sequence):
                 first_segment = True
                 next_sequence = sequence
 
-                # The next allowed publication time.
-                next_publish_at = None
-
                 while True:
-                    # Always request the next segment in order.
                     segment = wait_for_segment(
                         playlist_path,
                         published,
@@ -350,16 +345,6 @@ def run_video(item, output_dir, entries, sequence):
 
                     source_duration = segment["duration"]
 
-                    # After the initial buffer, maintain
-                    # real-time segment publication.
-                    if next_publish_at is not None:
-                        delay = (
-                            next_publish_at - time.monotonic()
-                        )
-
-                        if delay > 0:
-                            time.sleep(delay)
-
                     next_sequence = publish_segment(
                         source,
                         source_duration,
@@ -371,13 +356,6 @@ def run_video(item, output_dir, entries, sequence):
 
                     first_segment = False
                     published += 1
-
-                    # Once the initial buffer is published,
-                    # schedule the next segment using the
-                    # duration of the segment just published.
-                    next_publish_at = (
-                        time.monotonic() + source_duration
-                    )
 
                 return_code = process.wait()
 
