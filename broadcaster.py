@@ -139,6 +139,9 @@ def ffmpeg_command(url, output_dir, mode="copy"):
         "-hls_time", str(SEGMENT_LENGTH),
         "-hls_list_size", str(PLAYLIST_SIZE),
 
+        # Keep additional old segments available to lagging players.
+        "-hls_delete_threshold", "12",
+
         # Do not advertise independent segments.
         # Write completed files atomically.
         "-hls_flags",
