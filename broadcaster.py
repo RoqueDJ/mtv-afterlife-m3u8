@@ -67,7 +67,6 @@ def probe_media(url):
 def ffmpeg_command(url, output_dir, mode="copy"):
     playlist_path = output_dir / "stream.m3u8"
 
-    # Give every FFmpeg process unique segment filenames.
     unique_id = time.time_ns()
     segment_path = (
         output_dir / f"segment_{unique_id}_%09d.ts"
@@ -80,16 +79,14 @@ def ffmpeg_command(url, output_dir, mode="copy"):
         "-nostdin",
         "-y",
 
-        # Network recovery.
         "-reconnect", "1",
         "-reconnect_streamed", "1",
         "-reconnect_delay_max", "5",
         "-rw_timeout", "20000000",
 
-        # Generate missing presentation timestamps.
         "-fflags", "+genpts",
 
-        "-re",
+        # Read prerecorded sources without artificial realtime pacing.
         "-i", url,
 
         "-map", "0:v:0",
@@ -132,18 +129,13 @@ def ffmpeg_command(url, output_dir, mode="copy"):
         ])
 
     command.extend([
-        # Normalize negative output timestamps.
         "-avoid_negative_ts", "make_zero",
 
         "-f", "hls",
         "-hls_time", str(SEGMENT_LENGTH),
         "-hls_list_size", str(PLAYLIST_SIZE),
-
-        # Keep additional old segments available to lagging players.
         "-hls_delete_threshold", "12",
 
-        # Do not advertise independent segments.
-        # Write completed files atomically.
         "-hls_flags",
         (
             "append_list+delete_segments+omit_endlist+"
