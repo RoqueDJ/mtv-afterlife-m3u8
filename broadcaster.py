@@ -1,9 +1,14 @@
-
 import os
 import time
 import json
+import math
+import shutil
 import subprocess
+import threading
+import tempfile
+
 from pathlib import Path
+from datetime import datetime, timezone
 
 from playlist import make_cycle
 
@@ -12,17 +17,17 @@ FFPROBE = os.getenv("FFPROBE", "ffprobe")
 
 SEGMENT_LENGTH = 6
 PLAYLIST_SIZE = 8
+BUFFER_SEGMENTS = 3
 MAX_RETRIES = 3
 
 VIDEO_BITRATE = "1800k"
 AUDIO_BITRATE = "128k"
 
 PROBE_TIMEOUT = 30
+POLL_INTERVAL = 0.25
 
 
 def probe_media(url):
-    """Detect video and audio codecs."""
-
     command = [
         FFPROBE,
         "-v", "error",
@@ -50,27 +55,19 @@ def probe_media(url):
         for stream in data.get("streams", []):
             if stream.get("codec_type") == "video":
                 video_codec = stream.get("codec_name")
-
             elif stream.get("codec_type") == "audio":
                 audio_codec = stream.get("codec_name")
 
         return video_codec, audio_codec
 
     except Exception as error:
-        print(
-            f"Codec detection failed: {error}",
-            flush=True
-        )
+        print(f"Codec detection failed: {error}", flush=True)
         return None, None
 
 
-def ffmpeg_command(url, output_dir, mode="copy"):
-    playlist_path = output_dir / "stream.m3u8"
-
-    unique_id = time.time_ns()
-    segment_path = (
-        output_dir / f"segment_{unique_id}_%09d.ts"
-    )
+def ffmpeg_command(url, staging_dir, mode="copy"):
+    playlist_path = staging_dir / "staging.m3u8"
+    segment_path = staging_dir / "segment_%09d.ts"
 
     command = [
         FFMPEG,
@@ -79,14 +76,12 @@ def ffmpeg_command(url, output_dir, mode="copy"):
         "-nostdin",
         "-y",
 
+        "-rw_timeout", "20000000",
         "-reconnect", "1",
         "-reconnect_streamed", "1",
         "-reconnect_delay_max", "5",
-        "-rw_timeout", "20000000",
 
         "-fflags", "+genpts",
-
-        # Read prerecorded sources without artificial realtime pacing.
         "-i", url,
 
         "-map", "0:v:0",
@@ -133,15 +128,8 @@ def ffmpeg_command(url, output_dir, mode="copy"):
 
         "-f", "hls",
         "-hls_time", str(SEGMENT_LENGTH),
-        "-hls_list_size", str(PLAYLIST_SIZE),
-        "-hls_delete_threshold", "12",
-
-        "-hls_flags",
-        (
-            "append_list+delete_segments+omit_endlist+"
-            "discont_start+program_date_time+temp_file"
-        ),
-
+        "-hls_list_size", "0",
+        "-hls_flags", "temp_file+program_date_time",
         "-hls_segment_filename", str(segment_path),
         str(playlist_path)
     ])
@@ -149,15 +137,155 @@ def ffmpeg_command(url, output_dir, mode="copy"):
     return command
 
 
-def clear_old_files(output_dir):
-    output_dir.mkdir(parents=True, exist_ok=True)
+def read_staging_playlist(playlist_path):
+    if not playlist_path.exists():
+        return []
 
-    for file in output_dir.iterdir():
-        if file.is_file():
-            file.unlink()
+    try:
+        lines = playlist_path.read_text(
+            encoding="utf-8"
+        ).splitlines()
+    except OSError:
+        return []
+
+    segments = []
+    duration = None
+    discontinuity = False
+
+    for line in lines:
+        line = line.strip()
+
+        if line == "#EXT-X-DISCONTINUITY":
+            discontinuity = True
+
+        elif line.startswith("#EXTINF:"):
+            try:
+                duration = float(
+                    line.split(":", 1)[1].split(",", 1)[0]
+                )
+            except ValueError:
+                duration = None
+
+        elif line and not line.startswith("#"):
+            if duration is not None:
+                segments.append({
+                    "filename": line,
+                    "duration": duration,
+                    "discontinuity": discontinuity
+                })
+
+                duration = None
+                discontinuity = False
+
+    return segments
 
 
-def run_video(item, output_dir):
+def write_live_playlist(output_dir, entries, sequence):
+    playlist_path = output_dir / "stream.m3u8"
+    temp_path = output_dir / "stream.m3u8.tmp"
+
+    max_duration = max(
+        [entry["duration"] for entry in entries] or [SEGMENT_LENGTH]
+    )
+
+    target_duration = max(
+        8,
+        math.ceil(max_duration)
+    )
+
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        f"#EXT-X-TARGETDURATION:{target_duration}",
+        f"#EXT-X-MEDIA-SEQUENCE:{sequence}"
+    ]
+
+    for entry in entries:
+        if entry["discontinuity"]:
+            lines.append("#EXT-X-DISCONTINUITY")
+
+        lines.append(
+            f"#EXTINF:{entry['duration']:.6f},"
+        )
+
+        lines.append(
+            entry["filename"]
+        )
+
+    temp_path.write_text(
+        "\n".join(lines) + "\n",
+        encoding="utf-8"
+    )
+
+    os.replace(temp_path, playlist_path)
+
+
+def publish_segment(
+    source,
+    output_dir,
+    entries,
+    sequence,
+    first_segment
+):
+    filename = (
+        f"segment_{sequence:09d}.ts"
+    )
+
+    destination = output_dir / filename
+
+    shutil.copyfile(
+        source,
+        destination
+    )
+
+    entries.append({
+        "filename": filename,
+        "duration": source_duration,
+        "discontinuity": first_segment
+    })
+
+    while len(entries) > PLAYLIST_SIZE:
+        removed = entries.pop(0)
+
+        old_file = output_dir / removed["filename"]
+
+        try:
+            old_file.unlink()
+        except FileNotFoundError:
+            pass
+
+    write_live_playlist(
+        output_dir,
+        entries,
+        max(0, sequence - len(entries) + 1)
+    )
+
+    return sequence + 1
+
+
+def wait_for_segment(playlist_path, index, process):
+    while True:
+        segments = read_staging_playlist(playlist_path)
+
+        if index < len(segments):
+            segment = segments[index]
+            segment_path = (
+                playlist_path.parent / segment["filename"]
+            )
+
+            if segment_path.is_file():
+                return segment
+
+        if process.poll() is not None:
+            segments = read_staging_playlist(playlist_path)
+
+            if index >= len(segments):
+                return None
+
+        time.sleep(POLL_INTERVAL)
+
+
+def run_video(item, output_dir, entries, sequence):
     url = item["url"]
 
     video_codec, audio_codec = probe_media(url)
@@ -184,34 +312,98 @@ def run_video(item, output_dir):
             flush=True
         )
 
-        command = ffmpeg_command(
-            url,
-            output_dir,
-            mode
-        )
+        with tempfile.TemporaryDirectory(
+            prefix="mtv-staging-"
+        ) as temporary_directory:
 
-        try:
-            result = subprocess.run(
-                command,
-                check=False
+            staging_dir = Path(temporary_directory)
+
+            command = ffmpeg_command(
+                url,
+                staging_dir,
+                mode
             )
 
-            if result.returncode == 0:
-                return True
+            try:
+                process = subprocess.Popen(command)
 
-            print(
-                f"FFmpeg exited with code {result.returncode} "
-                f"using {mode} mode.",
-                flush=True
-            )
+                playlist_path = staging_dir / "staging.m3u8"
 
-        except Exception as error:
-            print(
-                f"FFmpeg error: {error}",
-                flush=True
-            )
+                published = 0
+                first_segment = True
+                next_sequence = sequence
+                previous_duration = None
 
-    return False
+                while True:
+                    segment = wait_for_segment(
+                        playlist_path,
+                        published,
+                        process
+                    )
+
+                    if segment is None:
+                        break
+
+                    # Keep an initial buffer before playback catches up.
+                    if published >= BUFFER_SEGMENTS:
+                        time.sleep(previous_duration or SEGMENT_LENGTH)
+
+                        # Check for newly completed segments after waiting.
+                        segment = wait_for_segment(
+                            playlist_path,
+                            published,
+                            process
+                        )
+
+                        if segment is None:
+                            break
+
+                    source = (
+                        staging_dir / segment["filename"]
+                    )
+
+                    source_duration = segment["duration"]
+
+                    next_sequence = publish_segment(
+                        source,
+                        output_dir,
+                        entries,
+                        next_sequence,
+                        first_segment
+                    )
+
+                    first_segment = False
+                    previous_duration = source_duration
+                    published += 1
+
+                return_code = process.wait()
+
+                if return_code == 0 and published > 0:
+                    return True, next_sequence
+
+                print(
+                    f"FFmpeg exited with code {return_code}.",
+                    flush=True
+                )
+
+            except Exception as error:
+                print(
+                    f"FFmpeg error: {error}",
+                    flush=True
+                )
+
+    return False, sequence
+
+
+def clear_old_files(output_dir):
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    for file in output_dir.iterdir():
+        if file.is_file():
+            file.unlink()
 
 
 def broadcaster(output_dir, update_status):
@@ -219,6 +411,9 @@ def broadcaster(output_dir, update_status):
 
     output_dir = Path(output_dir)
     clear_old_files(output_dir)
+
+    entries = []
+    sequence = 0
 
     print(
         "MTV Afterlife 90s broadcaster started.",
@@ -257,8 +452,14 @@ def broadcaster(output_dir, update_status):
                     flush=True
                 )
 
-                if run_video(item, output_dir):
-                    success = True
+                success, sequence = run_video(
+                    item,
+                    output_dir,
+                    entries,
+                    sequence
+                )
+
+                if success:
                     break
 
                 print(
@@ -285,5 +486,3 @@ def broadcaster(output_dir, update_status):
 
             if kind == "song":
                 previous_last_song = item["id"]
-
-            time.sleep(0.5)
