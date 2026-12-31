@@ -328,7 +328,6 @@ def run_video(item, output_dir, entries, sequence):
                 published = 0
                 first_segment = True
                 next_sequence = sequence
-                previous_duration = None
 
                 while True:
                     segment = wait_for_segment(
@@ -341,18 +340,27 @@ def run_video(item, output_dir, entries, sequence):
                         break
 
                     if published >= BUFFER_SEGMENTS:
-                        time.sleep(
-                            previous_duration or SEGMENT_LENGTH
-                        )
+                        while True:
+                            available = read_staging_playlist(
+                                playlist_path
+                            )
 
-                        segment = wait_for_segment(
-                            playlist_path,
-                            published,
-                            process
-                        )
+                            if len(available) > published:
+                                break
 
-                        if segment is None:
-                            break
+                            if process.poll() is not None:
+                                break
+
+                            time.sleep(POLL_INTERVAL)
+
+                    segment = wait_for_segment(
+                        playlist_path,
+                        published,
+                        process
+                    )
+
+                    if segment is None:
+                        break
 
                     source = (
                         staging_dir / segment["filename"]
@@ -370,7 +378,6 @@ def run_video(item, output_dir, entries, sequence):
                     )
 
                     first_segment = False
-                    previous_duration = source_duration
                     published += 1
 
                 return_code = process.wait()
