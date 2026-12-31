@@ -1,3 +1,4 @@
+
 import os
 import time
 import json
@@ -329,30 +330,11 @@ def run_video(item, output_dir, entries, sequence):
                 first_segment = True
                 next_sequence = sequence
 
+                # The next allowed publication time.
+                next_publish_at = None
+
                 while True:
-                    segment = wait_for_segment(
-                        playlist_path,
-                        published,
-                        process
-                    )
-
-                    if segment is None:
-                        break
-
-                    if published >= BUFFER_SEGMENTS:
-                        while True:
-                            available = read_staging_playlist(
-                                playlist_path
-                            )
-
-                            if len(available) > published:
-                                break
-
-                            if process.poll() is not None:
-                                break
-
-                            time.sleep(POLL_INTERVAL)
-
+                    # Always request the next segment in order.
                     segment = wait_for_segment(
                         playlist_path,
                         published,
@@ -368,6 +350,16 @@ def run_video(item, output_dir, entries, sequence):
 
                     source_duration = segment["duration"]
 
+                    # After the initial buffer, maintain
+                    # real-time segment publication.
+                    if next_publish_at is not None:
+                        delay = (
+                            next_publish_at - time.monotonic()
+                        )
+
+                        if delay > 0:
+                            time.sleep(delay)
+
                     next_sequence = publish_segment(
                         source,
                         source_duration,
@@ -379,6 +371,13 @@ def run_video(item, output_dir, entries, sequence):
 
                     first_segment = False
                     published += 1
+
+                    # Once the initial buffer is published,
+                    # schedule the next segment using the
+                    # duration of the segment just published.
+                    next_publish_at = (
+                        time.monotonic() + source_duration
+                    )
 
                 return_code = process.wait()
 
