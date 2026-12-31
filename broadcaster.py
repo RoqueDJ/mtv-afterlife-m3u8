@@ -57,16 +57,21 @@ def probe_media(url):
         return video_codec, audio_codec
 
     except Exception as error:
-        print(f"Codec detection failed: {error}", flush=True)
+        print(
+            f"Codec detection failed: {error}",
+            flush=True
+        )
         return None, None
 
 
 def ffmpeg_command(url, output_dir, mode="copy"):
     playlist_path = output_dir / "stream.m3u8"
 
-    # Prevent different FFmpeg processes from overwriting segments.
+    # Give every FFmpeg process unique segment filenames.
     unique_id = time.time_ns()
-    segment_path = output_dir / f"segment_{unique_id}_%09d.ts"
+    segment_path = (
+        output_dir / f"segment_{unique_id}_%09d.ts"
+    )
 
     command = [
         FFMPEG,
@@ -75,10 +80,14 @@ def ffmpeg_command(url, output_dir, mode="copy"):
         "-nostdin",
         "-y",
 
+        # Network recovery.
         "-reconnect", "1",
         "-reconnect_streamed", "1",
         "-reconnect_delay_max", "5",
         "-rw_timeout", "20000000",
+
+        # Generate missing presentation timestamps.
+        "-fflags", "+genpts",
 
         "-re",
         "-i", url,
@@ -123,14 +132,19 @@ def ffmpeg_command(url, output_dir, mode="copy"):
         ])
 
     command.extend([
+        # Normalize negative output timestamps.
+        "-avoid_negative_ts", "make_zero",
+
         "-f", "hls",
         "-hls_time", str(SEGMENT_LENGTH),
         "-hls_list_size", str(PLAYLIST_SIZE),
 
+        # Do not advertise independent segments.
+        # Write completed files atomically.
         "-hls_flags",
         (
             "append_list+delete_segments+omit_endlist+"
-            "discont_start+program_date_time+independent_segments"
+            "discont_start+program_date_time+temp_file"
         ),
 
         "-hls_segment_filename", str(segment_path),
@@ -163,7 +177,11 @@ def run_video(item, output_dir):
         and audio_codec in ("aac", None)
     )
 
-    modes = ["copy", "encode"] if copy_compatible else ["encode"]
+    modes = (
+        ["copy", "encode"]
+        if copy_compatible
+        else ["encode"]
+    )
 
     for mode in modes:
         print(
@@ -171,10 +189,17 @@ def run_video(item, output_dir):
             flush=True
         )
 
-        command = ffmpeg_command(url, output_dir, mode)
+        command = ffmpeg_command(
+            url,
+            output_dir,
+            mode
+        )
 
         try:
-            result = subprocess.run(command, check=False)
+            result = subprocess.run(
+                command,
+                check=False
+            )
 
             if result.returncode == 0:
                 return True
@@ -186,7 +211,10 @@ def run_video(item, output_dir):
             )
 
         except Exception as error:
-            print(f"FFmpeg error: {error}", flush=True)
+            print(
+                f"FFmpeg error: {error}",
+                flush=True
+            )
 
     return False
 
@@ -205,7 +233,10 @@ def broadcaster(output_dir, update_status):
     while True:
         schedule = make_cycle(previous_last_song)
 
-        print("New randomized song cycle created.", flush=True)
+        print(
+            "New randomized song cycle created.",
+            flush=True
+        )
 
         for item in schedule:
             title = item["title"]
